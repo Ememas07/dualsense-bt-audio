@@ -356,12 +356,13 @@ fn engine_loop(shared: Arc<SharedEngine>) {
         if test_tone {
             let prev = shared.test_tone_ticks.fetch_sub(1, Ordering::AcqRel);
             if prev > 0 {
+                let amp = (0.35 * cfg.speaker_volume).clamp(0.05, 1.0);
                 for s in &mut opus_pcm {
                     let t = tone_sample_idx as f32 / 45_000.0;
-                    *s = 0.35 * (std::f32::consts::TAU * 440.0 * t).sin();
+                    *s = amp * (std::f32::consts::TAU * 440.0 * t).sin();
                     tone_sample_idx += 1;
                 }
-                ui_spk_peak = ui_spk_peak.max(0.35);
+                ui_spk_peak = ui_spk_peak.max(amp);
                 send_speaker = true;
                 tail_left = SILENCE_TAIL_TICKS;
             }
@@ -386,15 +387,16 @@ fn engine_loop(shared: Arc<SharedEngine>) {
         if test_haptic {
             let prev = shared.test_haptic_ticks.fetch_sub(1, Ordering::AcqRel);
             if prev > 0 {
+                let amp = (0.45 * cfg.haptics_intensity).clamp(0.05, 1.0);
                 for pair in haptics_pcm.chunks_exact_mut(2) {
                     let t = haptic_sample_idx as f32 / 3_000.0;
-                    let v = (0.45 * 127.0 * (std::f32::consts::TAU * 65.0 * t).sin()).round() as i8;
+                    let v = (amp * 127.0 * (std::f32::consts::TAU * 65.0 * t).sin()).round() as i8;
                     pair[0] = v;
                     pair[1] = v;
                     haptic_sample_idx += 1;
                 }
-                ui_hap_l = ui_hap_l.max(0.45);
-                ui_hap_r = ui_hap_r.max(0.45);
+                ui_hap_l = ui_hap_l.max(amp);
+                ui_hap_r = ui_hap_r.max(amp);
                 has_haptics = true;
             }
         } else if haptics_on {

@@ -69,6 +69,19 @@ impl Biquad {
 }
 
 #[inline]
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.90;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let abs = x.abs();
+    if abs <= KNEE {
+        x
+    } else {
+        let limited = KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh();
+        x.signum() * limited.min(1.0)
+    }
+}
+
+#[inline]
 fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     0.5 * ((2.0 * y1)
         + (-y0 + y2) * t
@@ -197,7 +210,7 @@ impl SpeakerProcessor {
             if highpass {
                 mono = self.hpf.process(mono);
             }
-            let out = (mono * gain).tanh();
+            let out = soft_limit(mono * gain);
             peak = peak.max(out.abs());
             self.resampler.push(out);
         }
@@ -223,7 +236,7 @@ pub struct HapticsProcessor {
 impl HapticsProcessor {
     pub fn new(src_rate: u32, cutoff_hz: f32) -> Self {
         let sr = src_rate.max(8_000) as f64;
-        let fc = (cutoff_hz as f64).clamp(60.0, 400.0);
+        let fc = (cutoff_hz as f64).clamp(60.0, 1000.0);
         Self {
             src_rate: sr,
             cutoff_hz: fc,
@@ -236,7 +249,7 @@ impl HapticsProcessor {
 
     pub fn configure(&mut self, src_rate: u32, cutoff_hz: f32) {
         let sr = src_rate.max(8_000) as f64;
-        let fc = (cutoff_hz as f64).clamp(60.0, 400.0);
+        let fc = (cutoff_hz as f64).clamp(60.0, 1000.0);
         if (self.src_rate - sr).abs() > 0.5 {
             self.src_rate = sr;
             self.cutoff_hz = fc;
@@ -260,8 +273,8 @@ impl HapticsProcessor {
 
     pub fn push_stereo(&mut self, frames: &[[f32; 2]], intensity: f32) {
         for &[l, r] in frames {
-            let hl = (self.lpf_l.process(l) * intensity).tanh();
-            let hr = (self.lpf_r.process(r) * intensity).tanh();
+            let hl = soft_limit(self.lpf_l.process(l) * intensity);
+            let hr = soft_limit(self.lpf_r.process(r) * intensity);
             self.resamp_l.push(hl);
             self.resamp_r.push(hr);
         }
@@ -344,5 +357,22 @@ mod tests {
         let hp_stop = rms_of(Biquad::highpass(sr, 200.0), 50.0);
         let hp_pass = rms_of(Biquad::highpass(sr, 200.0), 1000.0);
         assert!(hp_pass > 0.65 && hp_stop < 0.08, "hp pass={hp_pass} stop={hp_stop}");
+    }
+
+    #[test]
+    fn soft_limit_stays_linear_below_knee_and_reaches_near_full_scale() {
+        for x in [-0.9f32, -0.5, 0.0, 0.5, 0.9] {
+            assert_eq!(soft_limit(x), x);
+        }
+        let mut prev = -1.0f32;
+        for step in -500..=500 {
+            let x = step as f32 / 100.0;
+            let y = soft_limit(x);
+            assert!((-1.0..=1.0).contains(&y));
+            assert!(y >= prev, "non-monotonic at x={x}: {y} < {prev}");
+            prev = y;
+        }
+        assert!(soft_limit(5.0) > 0.995);
+        assert!(soft_limit(-5.0) < -0.995);
     }
 }

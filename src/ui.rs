@@ -222,7 +222,8 @@ impl DualSenseApp {
                     ui.label("Volume");
                     if ui
                         .add(
-                            egui::Slider::new(&mut vol_pct, 0.0..=150.0)
+                            egui::Slider::new(&mut vol_pct, 0.0..=1000.0)
+                                .logarithmic(true)
                                 .suffix("%")
                                 .fixed_decimals(0),
                         )
@@ -232,19 +233,9 @@ impl DualSenseApp {
                     }
                 });
 
-                let mut hw_pct = (f32::from(self.config.hw_speaker_volume) / 127.0 * 100.0).round();
                 ui.horizontal(|ui| {
                     ui.label("Hardware Vol");
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut hw_pct, 0.0..=100.0)
-                                .suffix("%")
-                                .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
-                        self.config.hw_speaker_volume = ((hw_pct / 100.0) * 127.0).round() as u8;
-                    }
+                    ui.add(egui::Slider::new(&mut self.config.hw_speaker_volume, 0..=255));
                     ui.add_space(8.0);
                     ui.label("Preamp");
                     ui.add(egui::Slider::new(&mut self.config.speaker_preamp, 0..=7));
@@ -287,7 +278,8 @@ impl DualSenseApp {
                     ui.label("Intensity");
                     if ui
                         .add(
-                            egui::Slider::new(&mut inten_pct, 0.0..=200.0)
+                            egui::Slider::new(&mut inten_pct, 0.0..=1000.0)
+                                .logarithmic(true)
                                 .suffix("%")
                                 .fixed_decimals(0),
                         )
@@ -300,7 +292,7 @@ impl DualSenseApp {
                 ui.horizontal(|ui| {
                     ui.label("Bass Cutoff");
                     ui.add(
-                        egui::Slider::new(&mut self.config.haptics_cutoff_hz, 60.0..=400.0)
+                        egui::Slider::new(&mut self.config.haptics_cutoff_hz, 60.0..=1000.0)
                             .suffix(" Hz")
                             .fixed_decimals(0),
                     );

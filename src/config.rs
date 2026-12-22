@@ -11,9 +11,9 @@ pub struct AppConfig {
     pub device_id: Option<String>,
     pub auto_start: bool,
     pub speaker_enabled: bool,
-    /// Software gain multiplier (`0.0..=1.5`).
+    /// Software gain multiplier (`0.0..=10.0`).
     pub speaker_volume: f32,
-    /// DualSense hardware speaker volume register (`0..=127`).
+    /// DualSense hardware speaker volume register (`0..=255`).
     pub hw_speaker_volume: u8,
     /// DualSense hardware speaker preamp (`0..=7`).
     pub speaker_preamp: u8,
@@ -22,9 +22,9 @@ pub struct AppConfig {
     /// Mute the BT speaker when headphones are plugged into the controller's 3.5 mm jack.
     pub mute_on_controller_jack: bool,
     pub haptics_enabled: bool,
-    /// Bass-to-haptics drive multiplier (`0.0..=2.0`).
+    /// Bass-to-haptics drive multiplier (`0.0..=10.0`).
     pub haptics_intensity: f32,
-    /// Low-pass crossover cutoff in Hz (`60.0..=400.0`).
+    /// Low-pass crossover cutoff in Hz (`60.0..=1000.0`).
     pub haptics_cutoff_hz: f32,
 }
 

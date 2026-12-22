@@ -67,7 +67,7 @@ pub fn crc32_bt(report_body: &[u8]) -> u32 {
 }
 
 /// Builds a Bluetooth DualSense `0x31` control report configuring audio path,
-/// speaker hardware volume (`0..=127`), speaker preamp (`0..=7`), and haptics mode.
+/// speaker hardware volume (`0..=255`), speaker preamp (`0..=7`), and haptics mode.
 pub fn build_0x31_control(
     path: AudioPath,
     speaker_volume: u8,
@@ -91,7 +91,7 @@ pub fn build_0x31_control(
     match path {
         AudioPath::Speaker => {
             r[COMMON] |= SPEAKER_VOLUME_ENABLE;
-            r[COMMON + 5] = speaker_volume.min(0x7F);
+            r[COMMON + 5] = speaker_volume;
             r[COMMON + 7] = SPEAKER_OUTPUT_PATH;
             r[COMMON + 1] |= AUDIO_CONTROL2_ENABLE;
             r[COMMON + 37] = preamp.min(0x07);
@@ -212,6 +212,11 @@ mod tests {
         assert_eq!(jack[3], 0x83);
         assert_eq!(jack[10], 0x00);
         assert_eq!(&jack[74..78], &crc32_bt(&jack[..74]).to_le_bytes());
+
+        let max_spk = build_0x31_control(AudioPath::Speaker, 0xFF, 7, true, 547);
+        assert_eq!(max_spk[8], 0xFF);
+        assert_eq!(max_spk[40], 0x07);
+        assert_eq!(&max_spk[74..78], &crc32_bt(&max_spk[..74]).to_le_bytes());
     }
 
     #[test]
