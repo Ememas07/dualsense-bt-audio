@@ -79,4 +79,21 @@ fn main() {
     }
 
     build.compile("opus");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("icon.ico");
+        println!("cargo:rerun-if-changed={}", icon.display());
+        if icon.exists() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon(icon.to_str().expect("icon path must be UTF-8"));
+            res.set("ProductName", "DualSense BT Audio");
+            res.set(
+                "FileDescription",
+                "Stream any Windows audio device to a Sony DualSense speaker and HD haptics",
+            );
+            res.compile().expect("failed to compile Windows resources");
+        }
+    }
 }
