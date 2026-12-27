@@ -21,13 +21,13 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::core::{GUID, PCWSTR};
 
 /// `PKEY_Device_FriendlyName`.
-const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+pub(crate) const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
-const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+pub(crate) const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+pub(crate) const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+pub(crate) const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 
@@ -84,7 +84,7 @@ pub fn list_render_devices() -> Vec<AudioDeviceInfo> {
     out
 }
 
-unsafe fn device_id(device: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_id(device: &IMMDevice) -> Option<String> {
     let pwstr = unsafe { device.GetId().ok()? };
     if pwstr.is_null() {
         return None;
@@ -94,7 +94,7 @@ unsafe fn device_id(device: &IMMDevice) -> Option<String> {
     s
 }
 
-unsafe fn device_name(device: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_name(device: &IMMDevice) -> Option<String> {
     let store = unsafe { device.OpenPropertyStore(STGM_READ).ok()? };
     let mut val = unsafe { store.GetValue(&PKEY_FRIENDLY_NAME).ok()? };
     let inner = unsafe { &val.Anonymous.Anonymous };

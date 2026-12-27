@@ -302,6 +302,160 @@ impl HapticsProcessor {
     }
 }
 
+/// Full-rate stereo DSP processor for wired USB 4-channel DualSense output.
+///
+/// Bypasses resampling when `src_rate == dst_rate` (the common 48 kHz case) for
+/// zero extra latency and zero resampling artifacts.
+pub struct UsbProcessor {
+    src_rate: u32,
+    dst_rate: u32,
+    cutoff_hz: f64,
+    hpf: Biquad,
+    lpf_l: Biquad,
+    lpf_r: Biquad,
+    spk_resamp: FractionalResampler,
+    hap_resamp_l: FractionalResampler,
+    hap_resamp_r: FractionalResampler,
+    direct_spk: VecDeque<[f32; 2]>,
+    direct_hap: VecDeque<[f32; 2]>,
+}
+
+impl UsbProcessor {
+    pub fn new(src_rate: u32, dst_rate: u32, cutoff_hz: f32) -> Self {
+        let sr = src_rate.max(8_000);
+        let dr = dst_rate.max(8_000);
+        let fc = (cutoff_hz as f64).clamp(60.0, 1000.0);
+        Self {
+            src_rate: sr,
+            dst_rate: dr,
+            cutoff_hz: fc,
+            hpf: Biquad::highpass(sr as f64, 200.0),
+            lpf_l: Biquad::lowpass(sr as f64, fc),
+            lpf_r: Biquad::lowpass(sr as f64, fc),
+            spk_resamp: FractionalResampler::new(sr as f64, dr as f64),
+            hap_resamp_l: FractionalResampler::new(sr as f64, dr as f64),
+            hap_resamp_r: FractionalResampler::new(sr as f64, dr as f64),
+            direct_spk: VecDeque::with_capacity(4096),
+            direct_hap: VecDeque::with_capacity(4096),
+        }
+    }
+
+    pub fn configure(&mut self, src_rate: u32, dst_rate: u32, cutoff_hz: f32) {
+        let sr = src_rate.max(8_000);
+        let dr = dst_rate.max(8_000);
+        let fc = (cutoff_hz as f64).clamp(60.0, 1000.0);
+        if sr != self.src_rate || dr != self.dst_rate {
+            self.src_rate = sr;
+            self.dst_rate = dr;
+            self.cutoff_hz = fc;
+            self.hpf = Biquad::highpass(sr as f64, 200.0);
+            self.lpf_l = Biquad::lowpass(sr as f64, fc);
+            self.lpf_r = Biquad::lowpass(sr as f64, fc);
+            self.spk_resamp.set_rates(sr as f64, dr as f64);
+            self.hap_resamp_l.set_rates(sr as f64, dr as f64);
+            self.hap_resamp_r.set_rates(sr as f64, dr as f64);
+            self.direct_spk.clear();
+            self.direct_hap.clear();
+        } else if (self.cutoff_hz - fc).abs() > 1.0 {
+            self.cutoff_hz = fc;
+            self.lpf_l = Biquad::lowpass(sr as f64, fc);
+            self.lpf_r = Biquad::lowpass(sr as f64, fc);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hpf.reset();
+        self.lpf_l.reset();
+        self.lpf_r.reset();
+        self.spk_resamp.reset();
+        self.hap_resamp_l.reset();
+        self.hap_resamp_r.reset();
+        self.direct_spk.clear();
+        self.direct_hap.clear();
+    }
+
+    pub fn push_stereo(
+        &mut self,
+        frames: &[[f32; 2]],
+        speaker_on: bool,
+        speaker_highpass: bool,
+        speaker_gain: f32,
+        haptics_on: bool,
+        haptics_intensity: f32,
+    ) -> (f32, f32, f32) {
+        let mut spk_peak = 0.0f32;
+        let mut hap_l_peak = 0.0f32;
+        let mut hap_r_peak = 0.0f32;
+        let direct = self.src_rate == self.dst_rate;
+        let max_q = (self.dst_rate as usize / 10).max(2048); // ~100 ms max backlog
+
+        for &[l, r] in frames {
+            if speaker_on {
+                let mut mono = (l + r) * 0.5;
+                if speaker_highpass {
+                    mono = self.hpf.process(mono);
+                }
+                let s = soft_limit(mono * speaker_gain);
+                spk_peak = spk_peak.max(s.abs());
+                if direct {
+                    if self.direct_spk.len() >= max_q {
+                        self.direct_spk.pop_front();
+                    }
+                    self.direct_spk.push_back([s, s]);
+                } else {
+                    self.spk_resamp.push(s);
+                }
+            }
+            if haptics_on {
+                let hl = soft_limit(self.lpf_l.process(l) * haptics_intensity);
+                let hr = soft_limit(self.lpf_r.process(r) * haptics_intensity);
+                hap_l_peak = hap_l_peak.max(hl.abs());
+                hap_r_peak = hap_r_peak.max(hr.abs());
+                if direct {
+                    if self.direct_hap.len() >= max_q {
+                        self.direct_hap.pop_front();
+                    }
+                    self.direct_hap.push_back([hl, hr]);
+                } else {
+                    self.hap_resamp_l.push(hl);
+                    self.hap_resamp_r.push(hr);
+                }
+            }
+        }
+        (spk_peak, hap_l_peak, hap_r_peak)
+    }
+
+    pub fn pop_speaker(&mut self, max_frames: usize, out: &mut Vec<[f32; 2]>) {
+        out.clear();
+        if self.src_rate == self.dst_rate {
+            let n = max_frames.min(self.direct_spk.len());
+            out.extend(self.direct_spk.drain(..n));
+        } else if max_frames > 0 && self.spk_resamp.can_pop(max_frames) {
+            let mut tmp = vec![0.0f32; max_frames];
+            if self.spk_resamp.pop_block(&mut tmp) {
+                out.extend(tmp.into_iter().map(|s| [s, s]));
+            }
+        }
+    }
+
+    pub fn pop_haptics(&mut self, max_frames: usize, out: &mut Vec<[f32; 2]>) {
+        out.clear();
+        if self.src_rate == self.dst_rate {
+            let n = max_frames.min(self.direct_hap.len());
+            out.extend(self.direct_hap.drain(..n));
+        } else if max_frames > 0
+            && self.hap_resamp_l.can_pop(max_frames)
+            && self.hap_resamp_r.can_pop(max_frames)
+        {
+            let mut tl = vec![0.0f32; max_frames];
+            let mut tr = vec![0.0f32; max_frames];
+            if self.hap_resamp_l.pop_block(&mut tl) && self.hap_resamp_r.pop_block(&mut tr) {
+                out.extend(tl.into_iter().zip(tr).map(|(l, r)| [l, r]));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +528,30 @@ mod tests {
         }
         assert!(soft_limit(5.0) > 0.995);
         assert!(soft_limit(-5.0) < -0.995);
+    }
+
+    #[test]
+    fn usb_processor_passes_direct_48k_and_resamples_44k() {
+        let mut direct = UsbProcessor::new(48_000, 48_000, 180.0);
+        let input = [[0.25f32, -0.25f32]; 256];
+        direct.push_stereo(&input, true, false, 1.0, false, 1.0);
+        let mut spk_out = Vec::new();
+        direct.pop_speaker(256, &mut spk_out);
+        assert_eq!(spk_out.len(), 256);
+        assert!(spk_out.iter().all(|&[l, r]| l == 0.0 && r == 0.0));
+
+        let mut resamp = UsbProcessor::new(44_100, 48_000, 180.0);
+        let mut wave = Vec::with_capacity(1024);
+        for i in 0..1024 {
+            let s = 0.4 * (std::f64::consts::TAU * 440.0 * i as f64 / 44_100.0).sin() as f32;
+            wave.push([s, s]);
+        }
+        resamp.push_stereo(&wave, true, false, 1.0, true, 1.0);
+        let mut hap_out = Vec::new();
+        resamp.pop_speaker(480, &mut spk_out);
+        resamp.pop_haptics(480, &mut hap_out);
+        assert_eq!(spk_out.len(), 480);
+        assert_eq!(hap_out.len(), 480);
+        assert!(spk_out.iter().any(|&[l, _]| l.abs() > 0.2));
     }
 }

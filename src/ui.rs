@@ -91,7 +91,7 @@ impl DualSenseApp {
                         .color(Color32::WHITE),
                 );
                 ui.label(
-                    RichText::new("Clone Windows audio to speaker & HD haptics over Bluetooth")
+                    RichText::new("Clone Windows audio to speaker & HD haptics (USB or Bluetooth)")
                         .size(12.0)
                         .color(Color32::from_gray(165)),
                 );
@@ -105,7 +105,7 @@ impl DualSenseApp {
                         format!("{}  {}%{charge}", tel.controller.model_name, tel.controller.battery_percent),
                     )
                 } else {
-                    (ACCENT_AMBER, "No BT DualSense".into())
+                    (ACCENT_AMBER, "No DualSense".into())
                 };
                 egui::Frame::new()
                     .fill(CARD_BG)
@@ -185,9 +185,19 @@ impl DualSenseApp {
 
             if tel.streaming && tel.capture_rate > 0 {
                 ui.add_space(4.0);
+                let out_desc = if tel.controller.connected && !tel.controller.is_bluetooth {
+                    let out_khz = if tel.output_rate > 0 {
+                        tel.output_rate as f32 / 1000.0
+                    } else {
+                        48.0
+                    };
+                    format!("USB 4ch: {out_khz:.1} kHz PCM (uncompressed speaker + haptics)")
+                } else {
+                    "BT Speaker: 45.0 kHz Opus CELT (160 kbps)".to_string()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Input: {:.1} kHz · {} ch  →  BT Speaker: 45.0 kHz Opus CELT (160 kbps)",
+                        "Input: {:.1} kHz · {} ch  →  {out_desc}",
                         tel.capture_rate as f32 / 1000.0,
                         tel.capture_channels
                     ))

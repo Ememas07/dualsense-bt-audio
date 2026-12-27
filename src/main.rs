@@ -8,6 +8,7 @@ mod hid;
 mod opus;
 mod protocol;
 mod ui;
+mod usb_audio;
 
 use eframe::egui::Vec2;
 

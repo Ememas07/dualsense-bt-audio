@@ -3,10 +3,11 @@
 [![CI](https://github.com/Ememas07/dualsense-bt-audio/actions/workflows/ci.yml/badge.svg)](https://github.com/Ememas07/dualsense-bt-audio/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Clone any Windows audio output device (headphones, speakers, default device) to a **Sony DualSense** or **DualSense Edge** controller's built-in **speaker** and **HD voice-coil haptics** over **Bluetooth** — with **zero virtual audio drivers**, **zero admin rights**, and a single self-contained `.exe`.
+Clone any Windows audio output device (headphones, speakers, default device) to a **Sony DualSense** or **DualSense Edge** controller's built-in **speaker** and **HD voice-coil haptics** over **USB or Bluetooth** — with **zero virtual audio drivers**, **zero admin rights**, and a single self-contained `.exe`.
 
 ## Features
 
+- **USB & Bluetooth Auto-Detection:** Automatically uses uncompressed **4-channel 48 kHz WASAPI PCM** over wired USB (with HID `0x02` audio routing) and switches seamlessly to **Opus-over-HID** over Bluetooth (`0x31`/`0x32`/`0x35`).
 - **Any Windows Audio Device:** Choose your default output device or pick any active render endpoint via WASAPI loopback (supports 32-bit float & 16-bit PCM, any sample rate).
 - **Wireless Speaker Streaming (BT HID `0x35`):** Encodes mono audio with statically linked `libopus 1.5.2` (CELT `RestrictedLowDelay`, 160 kbps hard CBR, 480 samples / 200 bytes) over standard Win32 HID (`WriteFile` through `bthhid.sys`).
 - **Audio-to-Haptics (`0x32` / `0x35`):** Real-time stereo low-pass bass extraction (adjustable `60–1000 Hz` crossover & `0–1000%` drive) streamed as 3 kHz 8-bit signed PCM directly to the left/right voice-coil actuators.
@@ -15,8 +16,15 @@ Clone any Windows audio output device (headphones, speakers, default device) to 
 - **Live Status & Telemetry:** Battery level, charging indicator, 3.5 mm jack detect, live VU meters, active report ID (`0x35` / `0x32` / `Standby`), packet rate, pacing jitter, and failure count.
 - **Persistent Settings:** Automatically saves preferences to `%APPDATA%\DualSenseBTAudio\config.json` and restores the controller's audio path cleanly on exit.
 
-## How It Works (DualSense Bluetooth Audio-over-HID)
+## How It Works
 
+### Wired USB
+Over USB, the DualSense exposes a standard 4-channel 48 kHz USB Audio Class device alongside HID report `0x02`:
+- **Ch 1–2:** Built-in speaker (or 3.5 mm jack) — sent uncompressed at full sample rate.
+- **Ch 3–4:** Left/right voice-coil HD haptics — sent uncompressed at full sample rate (no 3 kHz downsampling).
+- **`0x02`:** Audio routing (`Speaker` vs `Jack`), hardware speaker volume (`0–255`), preamp (`0–7`), and haptics mode flags (no CRC-32).
+
+### Bluetooth (Audio-over-HID)
 Over Bluetooth Classic, Sony does not expose A2DP/HFP audio profiles on the DualSense. Instead, audio and haptics are tunneled inside HID output reports protected by a trailing little-endian IEEE 802.3 CRC-32 seeded with `0xA2` (and zero-padded to Windows `HIDP_CAPS.OutputReportByteLength`, typically `547` bytes):
 
 - **`0x31` (78 B body):** Audio routing (`Speaker` vs `Jack`), hardware speaker volume, preamp level, and haptics mode flags.

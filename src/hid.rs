@@ -1,4 +1,4 @@
-//! Win32 HID transport for a Bluetooth Sony DualSense / DualSense Edge.
+//! Win32 HID transport for a Sony DualSense / DualSense Edge over USB or Bluetooth.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +27,7 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use crate::protocol::{
-    ControllerStatus, DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID, parse_0x31_status,
+    ControllerStatus, DUALSENSE_EDGE_PID, DUALSENSE_PID, SONY_VID, Transport, parse_input_status,
 };
 
 const WRITE_TIMEOUT_MS: u32 = 100;
@@ -41,25 +41,29 @@ struct SharedState {
     headphones: AtomicBool,
 }
 
-/// Active Bluetooth DualSense HID connection with serialized writes and a
-/// lightweight background input-report reader for battery and jack status.
-pub struct BluetoothDualSense {
+/// Active DualSense HID connection (wired USB or Bluetooth) with serialized
+/// writes and a background input-report reader for battery and jack status.
+pub struct DualSenseDevice {
     handle: HANDLE,
     write_event: HANDLE,
     write_lock: Mutex<()>,
     state: Arc<SharedState>,
     reader: Option<JoinHandle<()>>,
+    transport: Transport,
     model_name: String,
     input_len: usize,
     output_len: usize,
 }
 
 // SAFETY: `handle` and `write_event` are owned exclusively and writes are serialized via `write_lock`.
-unsafe impl Send for BluetoothDualSense {}
+unsafe impl Send for DualSenseDevice {}
 
-impl BluetoothDualSense {
-    /// Finds and opens the first awake Bluetooth DualSense or DualSense Edge.
+impl DualSenseDevice {
+    /// Finds and opens an awake DualSense or DualSense Edge, preferring wired USB
+    /// over Bluetooth when both are present.
     pub fn open_first() -> Option<Self> {
+        let mut bt_candidate: Option<(HANDLE, u16, usize, usize, usize)> = None;
+
         for path in enumerate_hid_paths() {
             let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
             if !lower.contains("054c") {
@@ -69,56 +73,114 @@ impl BluetoothDualSense {
                 continue;
             };
             let is_dualsense = pid == DUALSENSE_PID || pid == DUALSENSE_EDGE_PID;
+            if !is_dualsense || output_len == 0 || feature_len == 0 {
+                unsafe { CloseHandle(handle) };
+                continue;
+            }
             let is_bt = lower.contains("{00001124-") || input_len > 64;
-            if !is_dualsense || !is_bt || output_len == 0 || feature_len == 0 {
-                unsafe { CloseHandle(handle) };
-                continue;
-            }
-            // Feature report 0x05 switches the controller to full 0x31 BT reports
-            // and doubles as an awake check for paired-but-sleeping devices.
-            let mut feat = vec![0u8; feature_len];
-            if !get_feature_report(handle, 0x05, &mut feat) {
-                unsafe { CloseHandle(handle) };
-                continue;
-            }
-            let write_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-            if write_event.is_null() {
-                unsafe { CloseHandle(handle) };
-                continue;
-            }
-
-            let state = Arc::new(SharedState {
-                alive: AtomicBool::new(true),
-                stop: AtomicBool::new(false),
-                battery_percent: AtomicU8::new(0),
-                charging: AtomicBool::new(false),
-                headphones: AtomicBool::new(false),
-            });
-            let reader_state = Arc::clone(&state);
-            let raw_handle = handle as usize;
-            let reader = std::thread::Builder::new()
-                .name("dualsense-hid-reader".into())
-                .spawn(move || read_loop(raw_handle as HANDLE, input_len, feature_len, reader_state))
-                .ok();
-
-            let model_name = if pid == DUALSENSE_EDGE_PID {
-                "DualSense Edge (BT)".to_string()
+            if is_bt {
+                // Feature report 0x05 switches a BT controller to full 0x31 reports
+                // and doubles as an awake check for paired-but-sleeping devices.
+                let mut feat = vec![0u8; feature_len];
+                if !get_feature_report(handle, 0x05, &mut feat) {
+                    unsafe { CloseHandle(handle) };
+                    continue;
+                }
+                if bt_candidate.is_none() {
+                    bt_candidate = Some((handle, pid, input_len, output_len, feature_len));
+                } else {
+                    unsafe { CloseHandle(handle) };
+                }
             } else {
-                "DualSense (BT)".to_string()
-            };
+                // Prefer wired USB immediately; release any earlier BT handle.
+                if let Some((bt_handle, ..)) = bt_candidate.take() {
+                    unsafe { CloseHandle(bt_handle) };
+                }
+                return Self::from_open(
+                    handle,
+                    pid,
+                    Transport::Usb,
+                    input_len,
+                    output_len,
+                    feature_len,
+                );
+            }
+        }
 
-            return Some(Self {
+        if let Some((handle, pid, input_len, output_len, feature_len)) = bt_candidate {
+            return Self::from_open(
                 handle,
-                write_event,
-                write_lock: Mutex::new(()),
-                state,
-                reader,
-                model_name,
+                pid,
+                Transport::Bluetooth,
                 input_len,
                 output_len,
-            });
+                feature_len,
+            );
         }
         None
+    }
+
+    fn from_open(
+        handle: HANDLE,
+        pid: u16,
+        transport: Transport,
+        input_len: usize,
+        output_len: usize,
+        feature_len: usize,
+    ) -> Option<Self> {
+        let write_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if write_event.is_null() {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+
+        let state = Arc::new(SharedState {
+            alive: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            battery_percent: AtomicU8::new(0),
+            charging: AtomicBool::new(false),
+            headphones: AtomicBool::new(false),
+        });
+        let reader_state = Arc::clone(&state);
+        let raw_handle = handle as usize;
+        let reader = std::thread::Builder::new()
+            .name("dualsense-hid-reader".into())
+            .spawn(move || {
+                read_loop(
+                    raw_handle as HANDLE,
+                    transport,
+                    input_len,
+                    feature_len,
+                    reader_state,
+                );
+            })
+            .ok();
+
+        let base = if pid == DUALSENSE_EDGE_PID {
+            "DualSense Edge"
+        } else {
+            "DualSense"
+        };
+        let suffix = match transport {
+            Transport::Usb => "USB",
+            Transport::Bluetooth => "BT",
+        };
+
+        Some(Self {
+            handle,
+            write_event,
+            write_lock: Mutex::new(()),
+            state,
+            reader,
+            transport,
+            model_name: format!("{base} ({suffix})"),
+            input_len,
+            output_len,
+        })
+    }
+
+    pub fn transport(&self) -> Transport {
+        self.transport
     }
 
     pub fn output_len(&self) -> usize {
@@ -136,6 +198,7 @@ impl BluetoothDualSense {
     pub fn status(&self) -> ControllerStatus {
         ControllerStatus {
             connected: self.is_alive(),
+            is_bluetooth: self.transport == Transport::Bluetooth,
             model_name: self.model_name.clone(),
             battery_percent: self.state.battery_percent.load(Ordering::Relaxed),
             charging: self.state.charging.load(Ordering::Relaxed),
@@ -151,7 +214,7 @@ impl BluetoothDualSense {
     }
 }
 
-impl Drop for BluetoothDualSense {
+impl Drop for DualSenseDevice {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::Release);
         if let Some(reader) = self.reader.take() {
@@ -164,7 +227,28 @@ impl Drop for BluetoothDualSense {
     }
 }
 
-fn read_loop(handle: HANDLE, input_len: usize, feature_len: usize, state: Arc<SharedState>) {
+/// Checks if a wired USB DualSense HID interface is currently present without
+/// taking ownership (used so a Bluetooth connection can hot-switch to USB).
+pub fn usb_present() -> bool {
+    for path in enumerate_hid_paths() {
+        let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+        if !lower.contains("054c") || lower.contains("{00001124-") {
+            continue;
+        }
+        if lower.contains("pid_0ce6") || lower.contains("pid_0df2") {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_loop(
+    handle: HANDLE,
+    transport: Transport,
+    input_len: usize,
+    feature_len: usize,
+    state: Arc<SharedState>,
+) {
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
     if event.is_null() {
         state.alive.store(false, Ordering::Release);
@@ -202,7 +286,16 @@ fn read_loop(handle: HANDLE, input_len: usize, feature_len: usize, state: Arc<Sh
             if unsafe { GetLastError() } != WAIT_TIMEOUT {
                 break;
             }
-            if state.stop.load(Ordering::Acquire) || !get_feature_report(handle, 0x05, &mut feat) {
+            if state.stop.load(Ordering::Acquire) {
+                unsafe {
+                    CancelIoEx(handle, &overlapped);
+                    GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                }
+                break;
+            }
+            // Over Bluetooth, Windows can keep the handle open after power-off;
+            // probe with feature report 0x05 to detect disconnection.
+            if transport == Transport::Bluetooth && !get_feature_report(handle, 0x05, &mut feat) {
                 unsafe {
                     CancelIoEx(handle, &overlapped);
                     GetOverlappedResult(handle, &overlapped, &mut got, 1);
@@ -213,7 +306,7 @@ fn read_loop(handle: HANDLE, input_len: usize, feature_len: usize, state: Arc<Sh
         if !ok {
             break;
         }
-        if let Some((pct, charging, jack)) = parse_0x31_status(&buf[..got as usize]) {
+        if let Some((pct, charging, jack)) = parse_input_status(&buf[..got as usize], transport) {
             state.battery_percent.store(pct, Ordering::Relaxed);
             state.charging.store(charging, Ordering::Relaxed);
             state.headphones.store(jack, Ordering::Release);
@@ -311,7 +404,12 @@ fn enumerate_hid_paths() -> Vec<Vec<u16>> {
     let mut guid = unsafe { std::mem::zeroed() };
     unsafe { HidD_GetHidGuid(&mut guid) };
     let set = unsafe {
-        SetupDiGetClassDevsW(&guid, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
+        SetupDiGetClassDevsW(
+            &guid,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
     };
     if set == INVALID_HANDLE_VALUE as isize {
         return paths;

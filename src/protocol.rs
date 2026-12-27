@@ -31,9 +31,17 @@ pub const BT_HAPTICS_RATE: f64 = 3_000.0;
 /// Exact Bluetooth tick duration in nanoseconds (`512 / 48_000 s`).
 pub const BT_TICK_NS: u64 = 10_666_667;
 
+const REPORT_0X02_MIN_LEN: usize = 48;
 const REPORT_0X31_LEN: usize = 78;
 const REPORT_0X32_LEN: usize = 142;
 const REPORT_0X35_LEN: usize = 334;
+
+/// Transport link used to talk to the connected DualSense controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Usb,
+    Bluetooth,
+}
 
 /// Target audio path on the DualSense controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +50,11 @@ pub enum AudioPath {
     Jack,
 }
 
-/// Live snapshot of the connected Bluetooth DualSense controller.
+/// Live snapshot of the connected DualSense controller (USB or Bluetooth).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ControllerStatus {
     pub connected: bool,
+    pub is_bluetooth: bool,
     pub model_name: String,
     pub battery_percent: u8,
     pub charging: bool,
@@ -64,6 +73,41 @@ pub fn crc32_bt(report_body: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Builds a wired USB DualSense `0x02` control report configuring audio path,
+/// speaker hardware volume (`0..=255`), speaker preamp (`0..=7`), and haptics mode.
+pub fn build_0x02_control(
+    path: AudioPath,
+    speaker_volume: u8,
+    preamp: u8,
+    haptics_mode: bool,
+    output_len: usize,
+) -> Vec<u8> {
+    const COMMON: usize = 1;
+    const AUDIO_CONTROL_ENABLE: u8 = 0x80;
+    const SPEAKER_VOLUME_ENABLE: u8 = 0x20;
+    const AUDIO_CONTROL2_ENABLE: u8 = 0x80;
+    const SPEAKER_OUTPUT_PATH: u8 = 3 << 4;
+
+    let mut r = vec![0u8; output_len.max(REPORT_0X02_MIN_LEN)];
+    r[0] = 0x02;
+    r[COMMON] = if haptics_mode { 0x00 } else { 0x03 };
+    r[COMMON] |= AUDIO_CONTROL_ENABLE;
+
+    match path {
+        AudioPath::Speaker => {
+            r[COMMON] |= SPEAKER_VOLUME_ENABLE;
+            r[COMMON + 5] = speaker_volume;
+            r[COMMON + 7] = SPEAKER_OUTPUT_PATH;
+            r[COMMON + 1] |= AUDIO_CONTROL2_ENABLE;
+            r[COMMON + 37] = preamp.min(0x07);
+        }
+        AudioPath::Jack => {
+            r[COMMON + 7] = 0x00;
+        }
+    }
+    r
 }
 
 /// Builds a Bluetooth DualSense `0x31` control report configuring audio path,
@@ -172,12 +216,7 @@ pub fn build_0x35_audio(
     r
 }
 
-/// Extracts `(battery_percent, charging, headphones_plugged)` from a BT `0x31` input report.
-pub fn parse_0x31_status(report: &[u8]) -> Option<(u8, bool, bool)> {
-    if report.first() != Some(&0x31) || report.len() < 56 {
-        return None;
-    }
-    let power = report[54];
+fn decode_battery(power: u8) -> (u8, bool) {
     let level = power & 0x0F;
     let state = (power >> 4) & 0x0F;
     let percent = match state {
@@ -186,8 +225,35 @@ pub fn parse_0x31_status(report: &[u8]) -> Option<(u8, bool, bool)> {
         _ => (level.min(10) * 10).min(100),
     };
     let charging = state == 0x01 || state == 0x02;
+    (percent, charging)
+}
+
+/// Extracts `(battery_percent, charging, headphones_plugged)` from a wired USB `0x01` input report.
+pub fn parse_0x01_status(report: &[u8]) -> Option<(u8, bool, bool)> {
+    if report.first() != Some(&0x01) || report.len() < 55 {
+        return None;
+    }
+    let (percent, charging) = decode_battery(report[53]);
+    let headphones_plugged = (report[54] & 0x01) != 0;
+    Some((percent, charging, headphones_plugged))
+}
+
+/// Extracts `(battery_percent, charging, headphones_plugged)` from a BT `0x31` input report.
+pub fn parse_0x31_status(report: &[u8]) -> Option<(u8, bool, bool)> {
+    if report.first() != Some(&0x31) || report.len() < 56 {
+        return None;
+    }
+    let (percent, charging) = decode_battery(report[54]);
     let headphones_plugged = (report[55] & 0x01) != 0;
     Some((percent, charging, headphones_plugged))
+}
+
+/// Extracts `(battery_percent, charging, headphones_plugged)` for the given transport.
+pub fn parse_input_status(report: &[u8], transport: Transport) -> Option<(u8, bool, bool)> {
+    match transport {
+        Transport::Usb => parse_0x01_status(report),
+        Transport::Bluetooth => parse_0x31_status(report),
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +283,23 @@ mod tests {
         assert_eq!(max_spk[8], 0xFF);
         assert_eq!(max_spk[40], 0x07);
         assert_eq!(&max_spk[74..78], &crc32_bt(&max_spk[..74]).to_le_bytes());
+    }
+
+    #[test]
+    fn control_0x02_usb_sets_offsets_without_crc() {
+        let spk = build_0x02_control(AudioPath::Speaker, 0xFF, 7, true, 48);
+        assert_eq!(spk.len(), 48);
+        assert_eq!(spk[0], 0x02);
+        assert_eq!(spk[1], 0xA0); // 0x80 audio ctrl + 0x20 speaker vol, rumble bits cleared
+        assert_eq!(spk[2], 0x80); // audio ctrl 2
+        assert_eq!(spk[6], 0xFF); // hardware volume
+        assert_eq!(spk[8], 0x30); // speaker path
+        assert_eq!(spk[38], 0x07); // preamp
+
+        let jack = build_0x02_control(AudioPath::Jack, 0x64, 2, false, 48);
+        assert_eq!(jack[0], 0x02);
+        assert_eq!(jack[1], 0x83);
+        assert_eq!(jack[8], 0x00);
     }
 
     #[test]
@@ -275,5 +358,14 @@ mod tests {
         assert_eq!(parse_0x31_status(&r), Some((100, true, false)));
 
         assert_eq!(parse_0x31_status(&[0x01; 64]), None);
+
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[53] = 0x18; // charging, level 8 -> 85%
+        usb[54] = 0x01; // headphones plugged in
+        assert_eq!(parse_0x01_status(&usb), Some((85, true, true)));
+        assert_eq!(parse_input_status(&usb, Transport::Usb), Some((85, true, true)));
+        assert_eq!(parse_input_status(&usb, Transport::Bluetooth), None);
+        assert_eq!(parse_0x01_status(&r), None);
     }
 }
